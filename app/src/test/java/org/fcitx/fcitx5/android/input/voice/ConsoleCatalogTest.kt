@@ -20,6 +20,7 @@ class ConsoleCatalogTest {
         api: Map<String, kotlinx.serialization.json.JsonObject>? = mapOf(
             "chat-completions" to buildJsonObject { put("base_url", "https://example.com") }
         ),
+        recommendedApi: String? = null,
         // models.dev v2 publishes `type: "chat"` for chat models.
         type: String? = "chat",
         status: String? = null,
@@ -34,6 +35,7 @@ class ConsoleCatalogTest {
         status = status,
         modalities = ConsoleApi.InferenceModel.Modalities(input = input),
         api = api,
+        recommended_api = recommendedApi,
         capabilities = when {
             tools == null && reasoning == null -> null
             else -> ConsoleApi.InferenceModel.Capabilities(
@@ -214,6 +216,75 @@ class ConsoleCatalogTest {
         assertEquals(ConsoleApi.DEFAULT_GOOGLE_BASE, noBase.baseUrl)
 
         assertNull(byId["opencode/google/other-protocol"])
+    }
+
+    @Test
+    fun interactionsModelsFollowRecommendedApiAndKeepGoogleDefaults() {
+        val config = config()
+        val channels = mapOf(
+            "opencode" to channel(
+                "opencode",
+                "My Workspace / OpenCode",
+                // Interactions-only, with published levels: selectable through
+                // the protocol fallback, and the channel's OpenAI-compatible
+                // base URL never addresses it.
+                "gemini-interactions" to model(
+                    "gemini-interactions",
+                    api = mapOf("interactions" to buildJsonObject {}),
+                    reasoning = ConsoleApi.InferenceModel.ReasoningSupport(
+                        supported = true,
+                        effort = listOf("low", "high"),
+                    ),
+                ),
+                // Several drivable APIs: the recommended one wins.
+                "gemini-recommended" to model(
+                    "gemini-recommended",
+                    api = mapOf(
+                        "chat-completions" to buildJsonObject { put("base_url", "https://example.com/chat") },
+                        "generate-content" to buildJsonObject { put("base_url", "https://example.com/google") },
+                        "interactions" to buildJsonObject {
+                            put("base_url", "https://example.com/interactions")
+                        },
+                    ),
+                    recommendedApi = "interactions",
+                ),
+                // A recommendation the api map does not serve is ignored.
+                "gemini-generate-content" to model(
+                    "gemini-generate-content",
+                    api = mapOf(
+                        "generate-content" to buildJsonObject {
+                            put("base_url", "https://example.com/google")
+                        }
+                    ),
+                    recommendedApi = "interactions",
+                ),
+            )
+        )
+        val byId = ConsoleCatalog.buildEntries(config, channels).associateBy { it.id }
+
+        val interactions = byId.getValue("opencode/gemini-interactions")
+        assertEquals(ConsoleApi.INTERACTIONS_PROTOCOL, interactions.protocol)
+        // No published route: the Google default, not the provider base URL.
+        assertEquals(ConsoleApi.DEFAULT_GOOGLE_BASE, interactions.baseUrl)
+        // Published effort levels become snake_case Interactions overlays.
+        assertEquals(listOf("low", "high"), interactions.variants)
+        assertEquals(
+            buildJsonObject {
+                put("generation_config", buildJsonObject {
+                    put("thinking_level", "high")
+                    put("thinking_summaries", "auto")
+                })
+            },
+            ConsoleCatalog.resolve(interactions, "high").bodyOverlay,
+        )
+
+        val recommended = byId.getValue("opencode/gemini-recommended")
+        assertEquals(ConsoleApi.INTERACTIONS_PROTOCOL, recommended.protocol)
+        assertEquals("https://example.com/interactions", recommended.baseUrl)
+
+        val generateContent = byId.getValue("opencode/gemini-generate-content")
+        assertEquals(ConsoleApi.GENERATE_CONTENT_PROTOCOL, generateContent.protocol)
+        assertEquals("https://example.com/google", generateContent.baseUrl)
     }
 
     @Test
