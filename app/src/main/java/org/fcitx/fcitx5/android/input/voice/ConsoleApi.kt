@@ -56,6 +56,16 @@ object ConsoleApi {
     /** The protocol key of Google's native generate-content API in models.dev v2 feeds. */
     const val GENERATE_CONTENT_PROTOCOL = "generate-content"
 
+    /** The protocol key of Google's Interactions API in models.dev v2 feeds. */
+    const val INTERACTIONS_PROTOCOL = "interactions"
+
+    /** The wire protocols the voice flow can drive. */
+    private val DRIVABLE_PROTOCOLS = setOf(
+        CHAT_COMPLETIONS_PROTOCOL,
+        GENERATE_CONTENT_PROTOCOL,
+        INTERACTIONS_PROTOCOL,
+    )
+
     val json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = false
@@ -196,6 +206,9 @@ object ConsoleApi {
         val status: String? = null,
         val modalities: Modalities? = null,
         val api: Map<String, JsonObject>? = null,
+
+        /** The protocol the catalog recommends, when the model publishes one. */
+        val recommended_api: String? = null,
         val capabilities: Capabilities? = null,
     ) {
         @Serializable
@@ -258,14 +271,27 @@ object ConsoleApi {
         }
 
         /**
-         * The protocol this app can drive for the model: OpenAI-compatible
-         * chat completions is preferred, Google's native generate-content is
-         * the fallback. Null when neither is served.
+         * The protocol this app can drive for the model. A published
+         * [recommended_api] wins once it names one of the drivable protocols
+         * and the `api` map actually carries it; otherwise OpenAI-compatible
+         * chat completions is preferred, then Google's native
+         * generate-content, then Interactions. Null when none is served.
          */
-        fun protocolFor(): String? = when {
-            api?.containsKey(CHAT_COMPLETIONS_PROTOCOL) == true -> CHAT_COMPLETIONS_PROTOCOL
-            api?.containsKey(GENERATE_CONTENT_PROTOCOL) == true -> GENERATE_CONTENT_PROTOCOL
-            else -> null
+        fun protocolFor(): String? {
+            val apis = api ?: return null
+            val recommended = recommended_api
+            if (recommended != null &&
+                recommended in DRIVABLE_PROTOCOLS &&
+                apis.containsKey(recommended)
+            ) {
+                return recommended
+            }
+            return when {
+                apis.containsKey(CHAT_COMPLETIONS_PROTOCOL) -> CHAT_COMPLETIONS_PROTOCOL
+                apis.containsKey(GENERATE_CONTENT_PROTOCOL) -> GENERATE_CONTENT_PROTOCOL
+                apis.containsKey(INTERACTIONS_PROTOCOL) -> INTERACTIONS_PROTOCOL
+                else -> null
+            }
         }
 
         /** The models.dev `base_url` published for one of the model's APIs. */

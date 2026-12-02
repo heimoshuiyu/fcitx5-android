@@ -205,7 +205,7 @@ object ConsoleCatalog {
                         // The channel's published route for the model and protocol
                         // wins; a channel-level base URL is its OpenAI-compatible
                         // one, so it only backs a chat-completions model up and
-                        // never overrides a generate-content model's address.
+                        // never overrides the Google-native protocols' address.
                         baseUrl = model.baseUrlFor(protocol)?.takeIf { it.isNotBlank() }
                             ?: (if (protocol == ConsoleApi.CHAT_COMPLETIONS_PROTOCOL)
                                 provider?.baseURL?.takeIf { it.isNotBlank() } else null)
@@ -271,10 +271,11 @@ object ConsoleCatalog {
 
     /**
      * The body overlay a published effort level sends on the entry's wire
-     * protocol: Chat Completions takes a top-level `reasoning_effort`, and
-     * the Gemini request's overlay merge places a top-level `thinkingConfig`
-     * under `generationConfig` on the wire. Nothing here turns reasoning off
-     * or names a level the model did not publish.
+     * protocol: Chat Completions takes a top-level `reasoning_effort`, the
+     * Gemini request's overlay merge places a top-level `thinkingConfig`
+     * under `generationConfig` on the wire, and Interactions takes the
+     * snake_case `generation_config` the reference client spells. Nothing
+     * here turns reasoning off or names a level the model did not publish.
      */
     private fun reasoningVariant(protocol: String, level: String): ConsoleApi.ConsoleVariant =
         ConsoleApi.ConsoleVariant(
@@ -284,6 +285,12 @@ object ConsoleCatalog {
                     put("thinkingConfig", buildJsonObject {
                         put("thinkingLevel", level)
                         put("includeThoughts", true)
+                    })
+                }
+                ConsoleApi.INTERACTIONS_PROTOCOL -> buildJsonObject {
+                    put("generation_config", buildJsonObject {
+                        put("thinking_level", level)
+                        put("thinking_summaries", "auto")
                     })
                 }
                 else -> buildJsonObject { put("reasoning_effort", level) }

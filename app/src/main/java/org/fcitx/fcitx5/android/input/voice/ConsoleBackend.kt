@@ -9,10 +9,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.put
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -20,19 +23,21 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.coroutines.executeAsync
 import org.fcitx.fcitx5.android.BuildConfig
+import org.fcitx.fcitx5.android.input.voice.agent.ChatSse
 import timber.log.Timber
 import java.security.SecureRandom
 import java.util.concurrent.TimeUnit
 
 /**
  * OpenCode Console backend — hosted transcription through the Console's
- * OpenAI-compatible chat completions endpoint, using the model and variant
+ * OpenAI-compatible chat completions endpoint, Google's native
+ * generate-content API or its Interactions API, using the model and variant
  * the user selected from the Console catalog.
  *
- * Request layout mirrors the OpenCode transcription client: a system prompt,
- * then user content made of an optional context block, an optional screenshot,
- * `<audio-starts>`, the WAV as `input_audio`, `<audio-ends>` and a
- * system-reminder restating the task.
+ * The chat and generate-content request layouts mirror the OpenCode
+ * transcription client: a system prompt, then user content made of an
+ * optional context block, an optional screenshot, `<audio-starts>`, the WAV,
+ * `<audio-ends>` and a system-reminder restating the task.
  *
  * Token lifecycle: a 401 triggers one refresh-token rotation and a single
  * retry; a failed refresh clears the session.
@@ -114,17 +119,17 @@ class ConsoleBackend(
         imageBase64: String?,
     ): TranscriptionResult {
         val sessionId = newSessionId()
-        // The OpenAI-compatible route posts a fixed path; Google's native API
-        // embeds the model id as one path segment before the method.
-        val url = when (resolved.protocol) {
-            ConsoleApi.GENERATE_CONTENT_PROTOCOL ->
-                "${resolved.baseUrl}/models/${encodeModelSegment(resolved.model)}:generateContent"
-            else -> "${resolved.baseUrl}/chat/completions"
-        }
+        val url = requestUrl(resolved)
         val body = when (resolved.protocol) {
+            ConsoleApi.CHAT_COMPLETIONS_PROTOCOL ->
+                buildChatBody(resolved, audioBase64, prompt, selectedText, imageBase64)
             ConsoleApi.GENERATE_CONTENT_PROTOCOL ->
                 buildGoogleBody(resolved, audioBase64, prompt, selectedText, imageBase64)
-            else -> buildChatBody(resolved, audioBase64, prompt, selectedText, imageBase64)
+            ConsoleApi.INTERACTIONS_PROTOCOL ->
+                buildInteractionsBody(resolved, audioBase64, prompt, selectedText, imageBase64)
+            else -> throw TranscriptionException(
+                "Unsupported transcription protocol: ${resolved.protocol}"
+            )
         }
         val request = Request.Builder()
             .url(url)
@@ -157,16 +162,20 @@ class ConsoleBackend(
                 )
             }
             val responseBody = response.body.string()
-            when (resolved.protocol) {
-                ConsoleApi.GENERATE_CONTENT_PROTOCOL -> return parseGeminiResponse(responseBody)
-                else -> {
+            return when (resolved.protocol) {
+                ConsoleApi.CHAT_COMPLETIONS_PROTOCOL -> {
                     val parsed = json.decodeFromString<ChatCompletionResponse>(responseBody)
                     val choice = parsed.choices?.firstOrNull()
                     if (choice?.finish_reason == "content_filter") {
                         throw TranscriptionException("Transcription blocked by the provider content filter.")
                     }
-                    return TranscriptionResult(text = choice?.message?.content ?: "")
+                    TranscriptionResult(text = choice?.message?.content ?: "")
                 }
+                ConsoleApi.GENERATE_CONTENT_PROTOCOL -> parseGeminiResponse(responseBody)
+                ConsoleApi.INTERACTIONS_PROTOCOL -> parseInteractionsStream(responseBody)
+                else -> throw TranscriptionException(
+                    "Unsupported transcription protocol: ${resolved.protocol}"
+                )
             }
         }
     }
@@ -392,6 +401,14 @@ class ConsoleBackend(
             "HARM_CATEGORY_DANGEROUS_CONTENT",
         )
 
+        /** The Interactions safety categories the reference transcription turns fully off. */
+        private val INTERACTIONS_SAFETY_OFF = listOf(
+            "harassment",
+            "hate_speech",
+            "sexually_explicit",
+            "dangerous_content",
+        )
+
         /** Gemini finish reasons that stop output on policy grounds. */
         val GEMINI_CONTENT_FILTER_REASONS = setOf(
             "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII",
@@ -412,6 +429,24 @@ class ConsoleBackend(
                 prompt?.takeIf { it.isNotBlank() }?.let {
                     "<TRANSCRIPTION_CONTEXT>\n$it\n</TRANSCRIPTION_CONTEXT>"
                 }
+            }
+        }
+
+        /**
+         * The endpoint for a resolved selection: Chat Completions and
+         * Interactions post fixed paths, while Google's native API embeds the
+         * model id as one path segment before the method.
+         */
+        fun requestUrl(resolved: ConsoleCatalog.Resolved): String {
+            val base = resolved.baseUrl.trimEnd('/')
+            return when (resolved.protocol) {
+                ConsoleApi.CHAT_COMPLETIONS_PROTOCOL -> "$base/chat/completions"
+                ConsoleApi.GENERATE_CONTENT_PROTOCOL ->
+                    "$base/models/${encodeModelSegment(resolved.model)}:generateContent"
+                ConsoleApi.INTERACTIONS_PROTOCOL -> "$base/interactions"
+                else -> throw TranscriptionException(
+                    "Unsupported transcription protocol: ${resolved.protocol}"
+                )
             }
         }
 
@@ -478,6 +513,119 @@ class ConsoleBackend(
         }
 
         /**
+         * Build an Interactions request in the reference client's shape: the
+         * system instruction as a plain string, one `user_input` step holding
+         * the same content order as the other protocols, the same reminder and
+         * audio markers, safety settings fully off because transcription must
+         * be verbatim, and streaming with no retained interaction.
+         */
+        fun buildInteractionsBody(
+            resolved: ConsoleCatalog.Resolved,
+            audioBase64: String,
+            prompt: String?,
+            selectedText: String?,
+            imageBase64: String?,
+        ): JsonObject {
+            val editMode = selectedText != null
+            val system = if (editMode) VOICE_EDIT_SYSTEM_PROMPT else TRANSCRIPTION_SYSTEM_PROMPT
+            val instruction = if (editMode) VOICE_EDIT_INSTRUCTION else TRANSCRIPTION_INSTRUCTION
+
+            fun textPart(text: String) = buildJsonObject {
+                put("type", "text")
+                put("text", text)
+            }
+
+            val content = buildJsonArray {
+                contextBlockText(prompt, selectedText)?.let { add(textPart(it)) }
+                parseDataUri(imageBase64)?.let { (mime, data) ->
+                    add(buildJsonObject {
+                        put("type", "image")
+                        put("data", data)
+                        put("mime_type", mime.lowercase())
+                    })
+                }
+                add(textPart("<audio-starts>"))
+                add(buildJsonObject {
+                    put("type", "audio")
+                    put("data", audioBase64)
+                    put("mime_type", "audio/wav")
+                })
+                add(textPart("<audio-ends>"))
+                add(textPart("<system-reminder>\n$instruction\n</system-reminder>"))
+            }
+
+            val base = buildJsonObject {
+                put("model", resolved.model)
+                put("input", buildJsonArray {
+                    add(buildJsonObject {
+                        put("type", "user_input")
+                        put("content", content)
+                    })
+                })
+                put("stream", true)
+                put("store", false)
+                put("system_instruction", system)
+                put("safety_settings", buildJsonArray {
+                    INTERACTIONS_SAFETY_OFF.forEach { type ->
+                        add(buildJsonObject {
+                            put("type", type)
+                            put("threshold", "off")
+                        })
+                    }
+                })
+                put("generation_config", buildJsonObject {})
+            }
+            return applyInteractionsOverlays(base, resolved.bodyOverlay)
+        }
+
+        /**
+         * Merge model and variant body overlays into an Interactions body.
+         * The protocol keeps sampling and reasoning controls in the snake_case
+         * `generation_config`, so a flat `topP` becomes `top_p`; an overlay
+         * can never replace the request's model, input, stream or safety
+         * settings. Unknown keys are dropped with a log instead of a 400.
+         */
+        private fun applyInteractionsOverlays(base: JsonObject, overlay: JsonObject): JsonObject {
+            val generationConfig = LinkedHashMap<String, JsonElement>()
+            (base["generation_config"] as? JsonObject)?.forEach { (key, value) ->
+                generationConfig[key] = value
+            }
+            fun mergeGeneration(key: String, value: JsonElement) {
+                val wireKey = when (key) {
+                    "temperature", "max_output_tokens", "seed",
+                    "thinking_level", "thinking_summaries" -> key
+                    "top_p", "topP" -> "top_p"
+                    else -> null
+                }
+                if (wireKey == null) {
+                    Timber.w("[Console] Dropping unsupported Interactions generation_config key: $key")
+                } else {
+                    generationConfig[wireKey] = value
+                }
+            }
+            overlay.forEach { (key, value) ->
+                when (key) {
+                    "generation_config" -> (value as? JsonObject)?.forEach { (nestedKey, nestedValue) ->
+                        mergeGeneration(nestedKey, nestedValue)
+                    } ?: Timber.w("[Console] Ignoring non-object Interactions generation_config overlay")
+                    "temperature", "top_p", "topP", "max_output_tokens", "seed",
+                    "thinking_level", "thinking_summaries" -> mergeGeneration(key, value)
+                    "model", "input", "stream", "store", "system_instruction", "safety_settings" ->
+                        Timber.w("[Console] Ignoring protected Interactions body overlay key: $key")
+                    else -> Timber.w("[Console] Dropping unsupported Interactions body overlay key: $key")
+                }
+            }
+            return buildJsonObject {
+                base.forEach { (key, value) ->
+                    if (key != "generation_config") put(key, value)
+                }
+                put("generation_config", buildJsonObject {
+                    generationConfig.forEach { (key, value) -> put(key, value) }
+                })
+            }
+        }
+
+        /**
          * Merge model and variant body overlays into a `generateContent` body.
          * Google's API rejects unknown top-level fields, so only the keys with
          * a matching wire location are translated into `generationConfig`;
@@ -505,6 +653,161 @@ class ConsoleBackend(
                 put("generationConfig", buildJsonObject { generationConfig.forEach { (k, v) -> put(k, v) } })
             }
         }
+
+        /**
+         * Parse an Interactions SSE stream the way the reference client does:
+         * `model_output` text deltas assemble the transcription while thought
+         * summaries and signatures stay out of it, and the interaction's
+         * terminal status — not `[DONE]` — decides success. An early end
+         * fails instead of returning a half transcription.
+         */
+        fun parseInteractionsStream(responseBody: String): TranscriptionResult {
+            val parser = ChatSse.Parser()
+            val events = ArrayList<ChatSse.Event>()
+            for (line in responseBody.lineSequence()) {
+                events += parser.feed(line)
+            }
+            events += parser.finish()
+
+            val stepTypes = HashMap<Int, String>()
+            val text = StringBuilder()
+            for (event in events) {
+                val data = event.data.trim()
+                if (data.isEmpty() || data == "[DONE]") continue
+                val payload = runCatching { ConsoleApi.json.parseToJsonElement(data) }.getOrNull() as? JsonObject
+                    ?: throw TranscriptionException("The transcription stream sent a malformed event.")
+                when (payload.stringValue("event_type")) {
+                    "step.start" -> {
+                        val index = payload.intValue("index")
+                            ?: throw TranscriptionException("The transcription stream sent a step without an index.")
+                        val step = payload["step"] as? JsonObject
+                            ?: throw TranscriptionException("The transcription stream sent a step without a body.")
+                        val type = step.stringValue("type")
+                            ?: throw TranscriptionException("The transcription stream sent a step without a type.")
+                        when (type) {
+                            "thought", "function_call" -> {}
+                            "model_output" -> (step["content"] as? JsonArray).orEmpty().forEach { part ->
+                                val content = part as? JsonObject
+                                    ?: throw TranscriptionException("Unsupported Interactions output: $part")
+                                val outputType = content.stringValue("type")
+                                    ?: throw TranscriptionException("Unsupported Interactions output: $part")
+                                if (outputType != "text") {
+                                    throw TranscriptionException("Unsupported Interactions output: $outputType")
+                                }
+                                content.stringValue("text")
+                                    ?.takeIf { it.isNotEmpty() }
+                                    ?.let { text.append(it) }
+                            }
+                            else -> throw TranscriptionException("Unsupported Interactions step: $type")
+                        }
+                        stepTypes[index] = type
+                    }
+                    "step.delta" -> {
+                        val index = payload.intValue("index")
+                            ?: throw TranscriptionException("The transcription stream sent a delta without an index.")
+                        val type = stepTypes[index]
+                            ?: throw TranscriptionException("The transcription stream sent a delta without a step.")
+                        val delta = payload["delta"] as? JsonObject
+                            ?: throw TranscriptionException("The transcription stream sent a delta without a body.")
+                        when (val deltaType = delta.stringValue("type")) {
+                            "text" -> {
+                                if (type != "model_output") {
+                                    throw TranscriptionException("Unexpected Interactions text delta on a $type step.")
+                                }
+                                delta.stringValue("text")?.let { text.append(it) }
+                            }
+                            "text_annotation_delta" -> {
+                                if (type != "model_output") {
+                                    throw TranscriptionException(
+                                        "Unexpected Interactions annotation delta on a $type step."
+                                    )
+                                }
+                            }
+                            "thought_summary" -> {
+                                if (type != "thought") {
+                                    throw TranscriptionException(
+                                        "Unexpected Interactions thought summary on a $type step."
+                                    )
+                                }
+                            }
+                            "thought_signature" -> {}
+                            "arguments_delta" -> {
+                                if (type != "function_call") {
+                                    throw TranscriptionException(
+                                        "Unexpected Interactions arguments delta on a $type step."
+                                    )
+                                }
+                            }
+                            else -> throw TranscriptionException("Unsupported Interactions delta: $deltaType")
+                        }
+                    }
+                    "interaction.completed" -> {
+                        val interaction = payload["interaction"] as? JsonObject
+                            ?: throw TranscriptionException(
+                                "The transcription stream completed without an interaction."
+                            )
+                        when (val status = interaction.stringValue("status")) {
+                            "completed", "incomplete", "requires_action" ->
+                                return TranscriptionResult(text = text.toString())
+                            "failed", "cancelled" -> {
+                                val errors = (interaction["errors"] as? JsonArray).orEmpty()
+                                val messages = errors.mapNotNull { error ->
+                                    (error as? JsonObject)?.stringValue("message")
+                                        ?.trim()?.takeIf { it.isNotEmpty() }
+                                }
+                                val code = errors.mapNotNull { error ->
+                                    (error as? JsonObject)?.stringValue("code")
+                                        ?.takeIf { it.isNotBlank() }
+                                }.firstOrNull()
+                                throw interactionsFailure(
+                                    code,
+                                    messages.joinToString("\n")
+                                        .ifEmpty { "Transcription request $status." },
+                                )
+                            }
+                            else -> throw TranscriptionException(
+                                "Unexpected terminal Interactions status: $status"
+                            )
+                        }
+                    }
+                    "error" -> {
+                        val error = payload["error"]
+                        val detail = error as? JsonObject
+                        val code = detail?.stringValue("code") ?: detail?.stringValue("error_type")
+                        val message = when (error) {
+                            is JsonObject -> error.stringValue("message")
+                            is JsonPrimitive -> error.content
+                            else -> null
+                        }?.trim()?.takeIf { it.isNotEmpty() }
+                        throw interactionsFailure(code, message ?: "Google Interactions stream error.")
+                    }
+                    // interaction.created/status_update carry no text; unknown
+                    // event types are ignored so new ones cannot fail a stream.
+                    else -> {}
+                }
+            }
+            throw TranscriptionException(
+                "The transcription stream ended before the interaction completed."
+            )
+        }
+
+        /** Map a stream failure code to the shared content-filter message. */
+        private fun interactionsFailure(code: String?, message: String): TranscriptionException {
+            val normalized = code?.trim()?.uppercase()?.replace('-', '_')
+            return if (normalized != null &&
+                (normalized == "CONTENT_BLOCKED" || normalized in GEMINI_CONTENT_FILTER_REASONS)
+            ) {
+                TranscriptionException("Transcription blocked by the provider content filter ($normalized).")
+            } else {
+                TranscriptionException(message)
+            }
+        }
+
+        private fun JsonObject.stringValue(key: String): String? =
+            (this[key] as? JsonPrimitive)?.takeIf { it.isString }?.content
+
+        private fun JsonObject.intValue(key: String): Int? =
+            (this[key] as? JsonPrimitive)?.intOrNull
 
         /** Split a `data:<mime>;base64,<data>` URI the reference client feeds to models. */
         private fun parseDataUri(dataUri: String?): Pair<String, String>? {
