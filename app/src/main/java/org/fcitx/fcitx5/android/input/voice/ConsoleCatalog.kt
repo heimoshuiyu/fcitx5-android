@@ -260,6 +260,28 @@ object ConsoleCatalog {
             ?: entries.find { it.providerKey == ConsoleApi.MANAGED_PROVIDER_KEY && it.modelId == value }
 
     /**
+     * The selection to seed for [kind] while [currentModelId] is blank: the
+     * managed connection's exact default model id, plus the `low` variant
+     * when the model publishes it and the model default (blank) otherwise.
+     * Returns null when a selection already exists or the catalog does not
+     * offer the default — an empty catalog, another channel's same-named
+     * model, or a managed model the workspace's config disabled (which
+     * [buildEntries] already dropped) — so the stored selection stays
+     * untouched.
+     */
+    fun initialSelection(entries: List<ModelEntry>, kind: Kind, currentModelId: String): Pair<String, String>? {
+        if (currentModelId.isNotBlank()) return null
+        val modelId = when (kind) {
+            Kind.Voice -> "gemini-4-hydrogen"
+            Kind.Agent -> "deepseek-v4.1-flash"
+        }
+        val entry = entries.find {
+            it.providerKey == ConsoleApi.MANAGED_PROVIDER_KEY && it.modelId == modelId
+        } ?: return null
+        return entry.id to if ("low" in entry.variants) "low" else ""
+    }
+
+    /**
      * The wire `model` value for the agent's fixed managed Chat Completions
      * endpoint: the managed connection serves its models under their bare
      * ids, while Go and BYOK connections are named by the provider key the

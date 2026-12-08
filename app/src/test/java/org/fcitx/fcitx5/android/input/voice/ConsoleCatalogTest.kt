@@ -709,4 +709,128 @@ class ConsoleCatalogTest {
         assertEquals(emptyList<String>(), byId.getValue("opencode/reason-off").variants)
         assertEquals(emptyList<String>(), byId.getValue("opencode/default-only").variants)
     }
+
+    @Test
+    fun initialSelectionSeedsManagedVoiceAndAgentDefaultsWithLow() {
+        val config = config(
+            "gemini-4-hydrogen" to ConsoleApi.ConsoleModel(modelID = "gemini-4-hydrogen"),
+            "deepseek-v4.1-flash" to ConsoleApi.ConsoleModel(modelID = "deepseek-v4.1-flash"),
+        )
+        val channels = mapOf(
+            "opencode" to channel(
+                "opencode",
+                "My Workspace / OpenCode",
+                "gemini-4-hydrogen" to model(
+                    "gemini-4-hydrogen",
+                    reasoning = ConsoleApi.InferenceModel.ReasoningSupport(
+                        supported = true,
+                        effort = listOf("low", "high"),
+                    ),
+                ),
+                "deepseek-v4.1-flash" to model(
+                    "deepseek-v4.1-flash",
+                    input = listOf("text"),
+                    tools = true,
+                    reasoning = ConsoleApi.InferenceModel.ReasoningSupport(
+                        supported = true,
+                        effort = listOf("low", "high"),
+                    ),
+                ),
+            ),
+            // A BYOK channel serves the same model ids; the seed still names
+            // the managed channel's entry, never this one.
+            "console-google" to channel(
+                "console-google",
+                "My Workspace / Google",
+                "gemini-4-hydrogen" to model(
+                    "gemini-4-hydrogen",
+                    api = mapOf("generate-content" to buildJsonObject {}),
+                ),
+                "deepseek-v4.1-flash" to model("deepseek-v4.1-flash", input = listOf("text"), tools = true),
+            ),
+        )
+        val voice = ConsoleCatalog.buildEntries(config, channels, ConsoleCatalog.Kind.Voice)
+        val agent = ConsoleCatalog.buildEntries(config, channels, ConsoleCatalog.Kind.Agent)
+
+        // Each surface seeds its own managed default with its published low
+        // level; the variant stays a separate pref value, never part of the id.
+        assertEquals(
+            "opencode/gemini-4-hydrogen" to "low",
+            ConsoleCatalog.initialSelection(voice, ConsoleCatalog.Kind.Voice, ""),
+        )
+        assertEquals(
+            "opencode/deepseek-v4.1-flash" to "low",
+            ConsoleCatalog.initialSelection(agent, ConsoleCatalog.Kind.Agent, ""),
+        )
+        // An existing choice, even a stale one, is never replaced.
+        assertNull(
+            ConsoleCatalog.initialSelection(
+                voice,
+                ConsoleCatalog.Kind.Voice,
+                "console-google/gemini-4-hydrogen",
+            )
+        )
+        assertNull(ConsoleCatalog.initialSelection(agent, ConsoleCatalog.Kind.Agent, "gone/model"))
+    }
+
+    @Test
+    fun initialSelectionNeedsTheExactSelectableManagedDefault() {
+        val config = config(
+            // The managed connection's agent default is disabled by config, so
+            // buildEntries drops it.
+            "deepseek-v4.1-flash" to ConsoleApi.ConsoleModel(
+                modelID = "deepseek-v4.1-flash",
+                disabled = true,
+            ),
+        )
+        val channels = mapOf(
+            "opencode" to channel(
+                "opencode",
+                "My Workspace / OpenCode",
+                // No published levels: the model is still seeded, with the
+                // model default variant.
+                "gemini-4-hydrogen" to model("gemini-4-hydrogen"),
+                // A different model whose display name mentions Hydrogen must
+                // not satisfy the exact model id.
+                "gemini-4-flash" to model("gemini-4-flash", name = "Gemini 4 Hydrogen"),
+                "deepseek-v4.1-flash" to model("deepseek-v4.1-flash", input = listOf("text"), tools = true),
+            ),
+            "console-google" to channel(
+                "console-google",
+                "My Workspace / Google",
+                "gemini-4-hydrogen" to model(
+                    "gemini-4-hydrogen",
+                    api = mapOf("generate-content" to buildJsonObject {}),
+                ),
+                "deepseek-v4.1-flash" to model("deepseek-v4.1-flash", input = listOf("text"), tools = true),
+            ),
+        )
+        val voice = ConsoleCatalog.buildEntries(config, channels, ConsoleCatalog.Kind.Voice)
+        val agent = ConsoleCatalog.buildEntries(config, channels, ConsoleCatalog.Kind.Agent)
+
+        // Model exists but publishes no low: seeded with the default variant.
+        assertEquals(
+            "opencode/gemini-4-hydrogen" to "",
+            ConsoleCatalog.initialSelection(voice, ConsoleCatalog.Kind.Voice, ""),
+        )
+        // The managed entry is disabled, so the BYOK same-name model must not
+        // stand in for it.
+        assertNull(ConsoleCatalog.initialSelection(agent, ConsoleCatalog.Kind.Agent, ""))
+        // A missing target or an empty catalog writes nothing.
+        assertNull(ConsoleCatalog.initialSelection(emptyList(), ConsoleCatalog.Kind.Voice, ""))
+        val byokOnly = ConsoleCatalog.buildEntries(
+            ConsoleApi.ConfigDocument(),
+            mapOf(
+                "console-google" to channel(
+                    "console-google",
+                    "My Workspace / Google",
+                    "gemini-4-hydrogen" to model(
+                        "gemini-4-hydrogen",
+                        api = mapOf("generate-content" to buildJsonObject {}),
+                    ),
+                ),
+            ),
+        )
+        assertNull(ConsoleCatalog.initialSelection(byokOnly, ConsoleCatalog.Kind.Voice, ""))
+    }
 }

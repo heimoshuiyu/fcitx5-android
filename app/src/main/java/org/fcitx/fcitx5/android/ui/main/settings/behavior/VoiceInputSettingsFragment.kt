@@ -23,6 +23,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import org.fcitx.fcitx5.android.R
 import org.fcitx.fcitx5.android.data.prefs.AppPrefs
+import org.fcitx.fcitx5.android.data.prefs.ManagedPreference
 import org.fcitx.fcitx5.android.data.prefs.ManagedPreferenceFragment
 import org.fcitx.fcitx5.android.input.voice.ConsoleApi
 import org.fcitx.fcitx5.android.input.voice.ConsoleCatalog
@@ -401,6 +402,12 @@ class VoiceInputSettingsFragment : ManagedPreferenceFragment(AppPrefs.getInstanc
                 ) { access ->
                     ConsoleCatalog.ensure(access, prefs.consoleOrgId.getValue())
                 }
+                seedInitialSelection(
+                    catalog.orEmpty(),
+                    ConsoleCatalog.Kind.Voice,
+                    prefs.consoleModelId,
+                    prefs.consoleVariantId,
+                )
                 updateConsoleEntries()
             } catch (e: CancellationException) {
                 throw e
@@ -418,6 +425,24 @@ class VoiceInputSettingsFragment : ManagedPreferenceFragment(AppPrefs.getInstanc
                 updateConsoleEntries()
             }
         }
+    }
+
+    /**
+     * Seed a blank model selection with the catalog's managed default once
+     * its entries loaded. Only a blank model is filled; an existing choice
+     * (including a stale or explicit-default one) keeps its model and
+     * variant, and a catalog without the exact default writes nothing.
+     */
+    private fun seedInitialSelection(
+        entries: List<ConsoleCatalog.ModelEntry>,
+        kind: ConsoleCatalog.Kind,
+        model: ManagedPreference.PString,
+        variant: ManagedPreference.PString,
+    ) {
+        val (modelId, variantId) =
+            ConsoleCatalog.initialSelection(entries, kind, model.getValue()) ?: return
+        model.setValue(modelId)
+        variant.setValue(variantId)
     }
 
     private fun updateModelPref(pref: Preference) {
@@ -578,6 +603,12 @@ class VoiceInputSettingsFragment : ManagedPreferenceFragment(AppPrefs.getInstanc
                 ) { access ->
                     ConsoleCatalog.ensure(access, prefs.consoleOrgId.getValue(), ConsoleCatalog.Kind.Agent)
                 }
+                seedInitialSelection(
+                    agentCatalog.orEmpty(),
+                    ConsoleCatalog.Kind.Agent,
+                    prefs.consoleAgentModelId,
+                    prefs.consoleAgentVariantId,
+                )
                 updateConsoleEntries()
             } catch (e: CancellationException) {
                 throw e
